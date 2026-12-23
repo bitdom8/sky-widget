@@ -1,87 +1,214 @@
-// main.cpp — Şeffaf, tıklama geçirgen Windows masaüstü gökyüzü widget'ı
+// main.cpp — Windows: şeffaf, tıklama geçirgen masaüstü gökyüzü widget'ı
+// (WebView2 + DirectComposition). Kapatma: saatin yanındaki simge → sağ tık → Çıkış
+#ifndef UNICODE
 #define UNICODE
 #define _UNICODE
+#endif
 #include <windows.h>
-#include <wrl.h>
+#include <shellapi.h>
+#include <dcomp.h>
 #include <string>
 #include "WebView2.h"
 
-using namespace Microsoft::WRL;
+#ifdef _MSC_VER
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "dcomp.lib")
+#endif
 
-static ComPtr<ICoreWebView2Controller> g_ctrl;
-static ComPtr<ICoreWebView2> g_wv;
+static const UINT WM_TRAY = WM_APP + 1;
+static HWND g_hwnd;
+static int g_w, g_h;
+static std::wstring g_dir;
+static NOTIFYICONDATAW g_nid = {};
+static IDCompositionDevice* g_dcomp = nullptr;
+static IDCompositionTarget* g_target = nullptr;
+static IDCompositionVisual* g_visual = nullptr;
+static ICoreWebView2CompositionController* g_comp = nullptr;
+static ICoreWebView2Controller* g_ctrl = nullptr;
 
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-  if (msg == WM_SIZE && g_ctrl) {
-    RECT rc; GetClientRect(hwnd, &rc);
-    g_ctrl->put_Bounds(rc);
-  } else if (msg == WM_DESTROY) {
-    PostQuitMessage(0);
-    return 0;
+// WebView2 "işlem bitti" bildirimleri için küçük COM sınıfı
+template <class I, class T>
+struct Done : I {
+  using Fn = void (*)(HRESULT, T*);
+  LONG refs = 1;
+  Fn fn;
+  explicit Done(Fn f) : fn(f) {}
+  virtual ~Done() {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+    if (!out) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(I)) {
+      *out = static_cast<I*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
   }
-  return DefWindowProc(hwnd, msg, wp, lp);
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG n = InterlockedDecrement(&refs);
+    if (n == 0) delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, T* obj) override {
+    fn(hr, obj);
+    return S_OK;
+  }
+};
+
+static void Fail(const wchar_t* step, HRESULT hr) {
+  wchar_t msg[256];
+  wsprintfW(msg, L"%s (0x%08X)", step, (unsigned)hr);
+  MessageBoxW(nullptr, msg, L"Share Sky", MB_ICONERROR);
+  PostQuitMessage(1);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+static void OnController(HRESULT hr, ICoreWebView2CompositionController* comp) {
+  if (FAILED(hr) || !comp) return Fail(L"WebView2 controller", hr);
+  g_comp = comp;
+  g_comp->AddRef();
+  hr = g_comp->QueryInterface(IID_PPV_ARGS(&g_ctrl));
+  if (FAILED(hr)) return Fail(L"ICoreWebView2Controller", hr);
 
-  const wchar_t* cls = L"ShareSkyWidget";
-  WNDCLASS wc = {};
+  ICoreWebView2Controller2* c2 = nullptr;
+  if (SUCCEEDED(g_ctrl->QueryInterface(IID_PPV_ARGS(&c2)))) {
+    COREWEBVIEW2_COLOR clear = {0, 0, 0, 0};
+    c2->put_DefaultBackgroundColor(clear);
+    c2->Release();
+  }
+  RECT rc = {0, 0, g_w, g_h};
+  g_ctrl->put_Bounds(rc);
+  g_comp->put_RootVisualTarget(g_visual);
+  g_dcomp->Commit();
+
+  ICoreWebView2* web = nullptr;
+  ICoreWebView2_3* web3 = nullptr;
+  hr = g_ctrl->get_CoreWebView2(&web);
+  if (SUCCEEDED(hr)) hr = web->QueryInterface(IID_PPV_ARGS(&web3));
+  if (FAILED(hr)) return Fail(L"ICoreWebView2_3", hr);
+  web3->SetVirtualHostNameToFolderMapping(L"sky.example", g_dir.c_str(),
+      COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+  web3->Navigate(L"https://sky.example/sky.html");
+  web3->Release();
+  web->Release();
+}
+
+static void OnEnvironment(HRESULT hr, ICoreWebView2Environment* env) {
+  if (FAILED(hr) || !env) return Fail(L"WebView2 ortam\u0131", hr);
+  ICoreWebView2Environment3* env3 = nullptr;
+  hr = env->QueryInterface(IID_PPV_ARGS(&env3));
+  if (FAILED(hr)) return Fail(L"WebView2 Runtime eski", hr);
+  auto* h = new Done<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler,
+                     ICoreWebView2CompositionController>(OnController);
+  hr = env3->CreateCoreWebView2CompositionController(g_hwnd, h);
+  h->Release();
+  env3->Release();
+  if (FAILED(hr)) Fail(L"CompositionController", hr);
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+  switch (m) {
+    case WM_WINDOWPOSCHANGING: {  // hep diğer pencerelerin altında kal
+      WINDOWPOS* p = reinterpret_cast<WINDOWPOS*>(lp);
+      p->hwndInsertAfter = HWND_BOTTOM;
+      p->flags &= ~SWP_NOZORDER;
+      return 0;
+    }
+    case WM_TRAY:
+      if (LOWORD(lp) == WM_RBUTTONUP) {
+        POINT pt;
+        GetCursorPos(&pt);
+        HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, 1, L"\u00C7\u0131k\u0131\u015F");
+        SetForegroundWindow(h);
+        int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, nullptr);
+        DestroyMenu(menu);
+        if (cmd == 1) DestroyWindow(h);
+      }
+      return 0;
+    case WM_DESTROY:
+      Shell_NotifyIconW(NIM_DELETE, &g_nid);
+      if (g_ctrl) g_ctrl->Close();
+      PostQuitMessage(0);
+      return 0;
+  }
+  return DefWindowProcW(h, m, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  if (FAILED(hr)) return 1;
+
+  // exe'nin bulunduğu klasör
+  wchar_t path[MAX_PATH];
+  GetModuleFileNameW(nullptr, path, MAX_PATH);
+  g_dir = path;
+  g_dir.erase(g_dir.find_last_of(L'\\'));
+  if (GetFileAttributesW((g_dir + L"\\sky.html").c_str()) == INVALID_FILE_ATTRIBUTES) {
+    MessageBoxW(nullptr, L"sky.html, exe ile ayn\u0131 klas\u00F6rde olmal\u0131.", L"Share Sky", MB_ICONERROR);
+    return 1;
+  }
+
+  WNDCLASSW wc = {};
   wc.lpfnWndProc = WndProc;
-  wc.hInstance = hInst;
-  wc.lpszClassName = cls;
-  RegisterClass(&wc);
+  wc.hInstance = inst;
+  wc.lpszClassName = L"ShareSky";
+  RegisterClassW(&wc);
 
-  const int W = 320, H = 260;
-  int sw = GetSystemMetrics(SM_CXSCREEN);
-  int x = sw - W - 24, y = 24; // Sağ üst köşe
+  // Sağ üst köşe (ekran ölçeğine göre)
+  int dpi = (int)GetDpiForSystem();
+  g_w = MulDiv(320, dpi, 96);
+  g_h = MulDiv(260, dpi, 96);
+  int pad = MulDiv(24, dpi, 96);
+  RECT work;
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
 
-  HWND hwnd = CreateWindowEx(
-    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-    cls, L"Share Sky", WS_POPUP, x, y, W, H,
-    nullptr, nullptr, hInst, nullptr);
+  g_hwnd = CreateWindowExW(
+      WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      wc.lpszClassName, L"Share Sky", WS_POPUP,
+      work.right - g_w - pad, work.top + pad, g_w, g_h,
+      nullptr, nullptr, inst, nullptr);
+  if (!g_hwnd) return 1;
+  SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
 
-  SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-  ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+  hr = DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&g_dcomp));
+  if (SUCCEEDED(hr)) hr = g_dcomp->CreateTargetForHwnd(g_hwnd, TRUE, &g_target);
+  if (SUCCEEDED(hr)) hr = g_dcomp->CreateVisual(&g_visual);
+  if (SUCCEEDED(hr)) hr = g_target->SetRoot(g_visual);
+  if (FAILED(hr)) {
+    Fail(L"DirectComposition", hr);
+    return 1;
+  }
+  ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
 
-  // Çalıştırıldığı klasördeki sky.html yolunu al
-  wchar_t dir[MAX_PATH];
-  GetModuleFileName(nullptr, dir, MAX_PATH);
-  std::wstring path(dir);
-  path = path.substr(0, path.find_last_of(L"\\/"));
-  std::wstring url = L"file:///" + path + L"/sky.html";
-  for (auto& ch : url) if (ch == L'\\') ch = L'/';
+  g_nid.cbSize = sizeof(g_nid);
+  g_nid.hWnd = g_hwnd;
+  g_nid.uID = 1;
+  g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  g_nid.uCallbackMessage = WM_TRAY;
+  g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+  lstrcpyW(g_nid.szTip, L"Share Sky");
+  Shell_NotifyIconW(NIM_ADD, &g_nid);
 
-  CreateCoreWebView2EnvironmentWithOptions(nullptr, nullptr, nullptr,
-    Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-      [hwnd, url](HRESULT, ICoreWebView2Environment* env) -> HRESULT {
-        env->CreateCoreWebView2Controller(hwnd,
-          Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-            [hwnd, url](HRESULT, ICoreWebView2Controller* ctrl) -> HRESULT {
-              if (!ctrl) return S_OK;
-              g_ctrl = ctrl;
-              g_ctrl->get_CoreWebView2(&g_wv);
+  wchar_t local[MAX_PATH] = L"";
+  GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+  std::wstring data = std::wstring(local) + L"\\ShareSky";
 
-              // Arka planı tamamen şeffaf yap
-              ComPtr<ICoreWebView2Controller2> c2;
-              if (SUCCEEDED(ctrl->QueryInterface(IID_PPV_ARGS(&c2)))) {
-                COREWEBVIEW2_COLOR trans = { 0, 0, 0, 0 };
-                c2->put_DefaultBackgroundColor(trans);
-              }
-
-              RECT rc; GetClientRect(hwnd, &rc);
-              g_ctrl->put_Bounds(rc);
-              g_wv->Navigate(url.c_str());
-              return S_OK;
-            }).Get());
-        return S_OK;
-      }).Get());
+  auto* h = new Done<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+                     ICoreWebView2Environment>(OnEnvironment);
+  hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, data.c_str(), nullptr, h);
+  h->Release();
+  if (FAILED(hr)) Fail(L"WebView2 Runtime bulunamad\u0131", hr);
 
   MSG msg;
-  while (GetMessage(&msg, nullptr, 0, 0)) {
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
-    DispatchMessage(&msg);
+    DispatchMessageW(&msg);
   }
   CoUninitialize();
-  return 0;
+  return (int)msg.wParam;
 }
