@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent !important;
+    user-select: none;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+let w = 0, h = 0;
+function resize() {
+  const dpr = devicePixelRatio || 1;
+  w = innerWidth; h = innerHeight;
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+const sunImg = new Image(); sunImg.src = 'sun-256.webp';
+const moonImg = new Image(); moonImg.src = 'moon-256.webp';
+
+// Konum (varsayılan: Viyana — isterseniz İstanbul için 41.01, 28.98 yapın)
+const LAT = 48.21, LON = 16.37;
+const RAD = Math.PI / 180;
+
+const clamp = (a, b, v) => Math.max(a, Math.min(b, v));
+const two = (n) => (n < 10 ? '0' : '') + n;
+const fmtHm = (m) => { m = ((Math.round(m) % 1440) + 1440) % 1440; return two(Math.floor(m / 60)) + ':' + two(m % 60); };
+const fmtDur = (mins) => {
+  const m = Math.max(1, Math.round(mins));
+  const hh = Math.floor(m / 60), mm = m % 60;
+  return hh > 0 ? (mm > 0 ? hh + ' sa ' + mm + ' dk' : hh + ' sa') : mm + ' dk';
+};
+
+function calcAstro(now) {
+  const d = now / 86400000 - 10957.5, e = RAD * 23.4397;
+  const phi = RAD * LAT, lw = RAD * -LON;
+  const M = RAD * (357.5291 + 0.98560028 * d);
+  const C = RAD * (1.9148 * Math.sin(M) + 0.02 * Math.sin(2 * M));
+  const L = M + C + RAD * 102.9372 + Math.PI;
+  const dec = Math.asin(Math.sin(L) * Math.sin(e));
+  const ra = Math.atan2(Math.sin(L) * Math.cos(e), Math.cos(L));
+  const sid = RAD * (280.16 + 360.9856235 * d) - lw;
+  const H = sid - ra;
+  const sunAlt = Math.asin(Math.sin(phi) * Math.sin(dec) + Math.cos(phi) * Math.cos(dec) * Math.cos(H));
+  const sunAz = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(dec) * Math.cos(phi));
+
+  const Lm = RAD * (218.316 + 13.176396 * d), Mm = RAD * (134.963 + 13.064993 * d), Fm = RAD * (93.272 + 13.229350 * d);
+  const l = Lm + RAD * 6.289 * Math.sin(Mm), b = RAD * 5.128 * Math.sin(Fm);
+  const dt = 385001 - 20905 * Math.cos(Mm);
+  const ram = Math.atan2(Math.sin(l) * Math.cos(e) - Math.tan(b) * Math.sin(e), Math.cos(l));
+  const decm = Math.asin(Math.sin(b) * Math.cos(e) + Math.cos(b) * Math.sin(e) * Math.sin(l));
+  const Hm = sid - ram;
+  const moonAlt = Math.asin(Math.sin(phi) * Math.sin(decm) + Math.cos(phi) * Math.cos(decm) * Math.cos(Hm));
+  const moonAz = Math.atan2(Math.sin(Hm), Math.cos(Hm) * Math.sin(phi) - Math.tan(decm) * Math.cos(phi));
+  const phiI = Math.acos(clamp(-1, 1, Math.sin(dec) * Math.sin(decm) + Math.cos(dec) * Math.cos(decm) * Math.cos(ra - ram)));
+  const inc = Math.atan2(149598000 * Math.sin(phiI), dt - 149598000 * Math.cos(phiI));
+  const frac = (1 + Math.cos(inc)) / 2;
+  return { sunAlt, sunAz, moonAlt, moonAz, frac };
+}
+
+function nextPrayer(dt) {
+  const tz = -dt.getTimezoneOffset() / 60;
+  const u0 = Date.UTC(2000, 0, 1), uD = Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate());
+  const n = Math.round((uD - u0) / 86400000) + 0.875;
+  const L0 = ((280.46646 + 0.9856474 * n) % 360 + 360) % 360;
+  const g0 = (((357.52911 + 0.9856003 * n) % 360 + 360) % 360) * RAD;
+  const ep = 23.439291 * RAD, tn = Math.tan(ep / 2), y2 = tn * tn, Lr = L0 * RAD;
+  const dc = Math.asin(Math.sin(ep) * Math.sin((L0 + 1.914602 * Math.sin(g0) + 0.019993 * Math.sin(2 * g0)) * RAD));
+  const eot = (4 / RAD) * (y2 * Math.sin(2 * Lr) - 0.033417268 * Math.sin(g0) + 0.0668345 * y2 * Math.sin(g0) * Math.cos(2 * Lr) - 0.5 * y2 * y2 * Math.sin(4 * Lr) - 0.000349 * Math.sin(2 * g0));
+  const ph = LAT * RAD, T = (12 + tz - LON / 15) * 60 - eot;
+  const norm = (x) => ((Math.round(x) % 1440) + 1440) % 1440;
+  const ac = (v) => Math.acos(clamp(-1, 1, v)) / RAD * 4;
+  const cIm = (Math.sin(-19 * RAD) - Math.sin(ph) * Math.sin(dc)) / (Math.cos(ph) * Math.cos(dc));
+  const cSr = (Math.sin(-0.833 * RAD) - Math.sin(ph) * Math.sin(dc)) / (Math.cos(ph) * Math.cos(dc));
+  const cAs = (Math.sin(Math.atan(1 / (1 + Math.tan(Math.abs(ph - dc))))) - Math.sin(ph) * Math.sin(dc)) / (Math.cos(ph) * Math.cos(dc));
+  const cIs = (Math.sin(-17 * RAD) - Math.sin(ph) * Math.sin(dc)) / (Math.cos(ph) * Math.cos(dc));
+  const times = [
+    norm(T - ac(cIm) - 12), norm(T - ac(cSr)), norm(T + 10.5),
+    norm(T + ac(cAs) + 11), norm(T + ac(cSr) + 7.5), norm(T + ac(cIs) + 11)
+  ];
+  const names = ['İmsak', 'Güneş', 'Öğle', 'İkindi', 'Akşam', 'Yatsı'];
+  const nowM = dt.getHours() * 60 + dt.getMinutes() + dt.getSeconds() / 60;
+  for (let i = 0; i < 6; i++) {
+    if (times[i] > nowM) return '🕌 ' + names[i] + ' · ' + fmtDur(times[i] - nowM) + ' (' + fmtHm(times[i]) + ')';
+  }
+  return '🕌 İmsak · ' + fmtDur(1440 - nowM + times[0]) + ' (' + fmtHm(times[0]) + ')';
+}
+
+function draw() {
+  ctx.clearRect(0, 0, w, h);
+  const now = Date.now(), dt = new Date(now);
+  const { sunAlt, moonAlt, frac } = calcAstro(now);
+  const sDeg = sunAlt / RAD, day = sDeg >= -2;
+  const cx = w * 0.5, cy = h * 0.44, r = Math.min(w, h) * 0.24;
+
+  // Güneş / Ay doku + yumuşak hale
+  if (day) {
+    const sg = ctx.createRadialGradient(cx, cy, r * 0.35, cx, cy, r * 2.25);
+    sg.addColorStop(0, 'rgba(255,248,214,0.92)');
+    sg.addColorStop(0.28, 'rgba(255,204,96,0.52)');
+    sg.addColorStop(1, 'rgba(255,150,40,0)');
+    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(cx, cy, r * 2.25, 0, 6.283); ctx.fill();
+    if (sunImg.complete && sunImg.naturalWidth) {
+      ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.283); ctx.clip();
+      ctx.drawImage(sunImg, cx - r * 1.46, cy - r * 1.46, r * 2.92, r * 2.92);
+      ctx.restore();
+    }
+  } else {
+    const mg = ctx.createRadialGradient(cx, cy, r * 0.4, cx, cy, r * 2.1);
+    mg.addColorStop(0, 'rgba(205,224,255,0.48)');
+    mg.addColorStop(1, 'rgba(110,130,230,0)');
+    ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(cx, cy, r * 2.1, 0, 6.283); ctx.fill();
+    if (moonImg.complete && moonImg.naturalWidth) {
+      ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.283); ctx.clip();
+      ctx.drawImage(moonImg, cx - r, cy - r, r * 2, r * 2);
+      ctx.fillStyle = 'rgba(7,11,26,' + ((1 - frac) * 0.78).toFixed(2) + ')';
+      ctx.beginPath(); ctx.arc(cx + r * frac * 0.9, cy, r * 1.05, 0, 6.283); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Alt kısımda şeffaf vakit kapsülü
+  const txt = nextPrayer(dt);
+  ctx.font = '600 13px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  const tw = ctx.measureText(txt).width + 26;
+  const px = cx - tw / 2, py = h - 38, ph = 28;
+  ctx.fillStyle = day ? 'rgba(255,255,255,0.58)' : 'rgba(11,19,43,0.62)';
+  ctx.beginPath();
+  ctx.roundRect(px, py, tw, ph, 14);
+  ctx.fill();
+  ctx.fillStyle = day ? '#0f172a' : '#f8fafc';
+  ctx.fillText(txt, cx, py + 18.5);
+}
+
+draw();
+setInterval(draw, 1000);
+</script>
+</body>
+</html>
