@@ -9,13 +9,28 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Download WebView2 SDK
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2" -OutFile "wv2.zip"
           Expand-Archive -Path "wv2.zip" -DestinationPath "webview2" -Force
+          if (!(Test-Path "webview2\build\native\include\WebView2.h")) {
+            Write-Error "WebView2.h not found in expected path!"
+            Get-ChildItem -Recurse webview2 | Select-Object FullName
+            exit 1
+          }
+
+      - name: Verify source files
+        shell: pwsh
+        run: |
+          Get-ChildItem -Name
+          if (!(Test-Path "main.cpp")) {
+            Write-Error "main.cpp not found in repo root!"
+            exit 1
+          }
 
       - name: Setup MSVC Developer Prompt
         uses: ilammy/msvc-dev-cmd@v1
