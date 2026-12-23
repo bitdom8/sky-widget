@@ -27,8 +27,14 @@ jobs:
         shell: pwsh
         run: |
           Get-ChildItem -Name
-          if (!(Test-Path "main.cpp")) {
-            Write-Error "main.cpp not found in repo root!"
+          foreach ($f in "main.cpp", "sky.html") {
+            if (!(Test-Path $f)) {
+              Write-Error "$f not found in repo root!"
+              exit 1
+            }
+          }
+          if (Select-String -Path "main.cpp" -Pattern "gtk/gtk.h" -SimpleMatch -Quiet) {
+            Write-Error "main.cpp is the Linux (GTK) version. Rename it to linux-sky.cpp and add the Windows main.cpp."
             exit 1
           }
 
@@ -38,7 +44,7 @@ jobs:
       - name: Compile sky-widget.exe
         shell: cmd
         run: |
-          cl /EHsc /O2 /MD /I"webview2\build\native\include" main.cpp /link /SUBSYSTEM:WINDOWS user32.lib ole32.lib advapi32.lib shell32.lib "webview2\build\native\x64\WebView2LoaderStatic.lib" /OUT:sky-widget.exe
+          cl /EHsc /O2 /MT /utf-8 /I"webview2\build\native\include" main.cpp /Fe:sky-widget.exe /link /SUBSYSTEM:WINDOWS user32.lib ole32.lib advapi32.lib shell32.lib dcomp.lib "webview2\build\native\x64\WebView2LoaderStatic.lib"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
