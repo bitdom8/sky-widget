@@ -1,0 +1,36 @@
+name: Build sky-widget.exe
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download WebView2 SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2" -OutFile "wv2.zip"
+          Expand-Archive -Path "wv2.zip" -DestinationPath "webview2" -Force
+
+      - name: Setup MSVC Developer Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile sky-widget.exe
+        shell: cmd
+        run: |
+          cl /EHsc /O2 /MD /I"webview2\build\native\include" main.cpp /link /SUBSYSTEM:WINDOWS user32.lib ole32.lib "webview2\build\native\x64\WebView2LoaderStatic.lib" /OUT:sky-widget.exe
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sky-widget-windows
+          path: |
+            sky-widget.exe
+            sky.html
+            sun-256.webp
+            moon-256.webp
