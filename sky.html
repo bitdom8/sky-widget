@@ -112,28 +112,38 @@ function draw() {
   const sDeg = sunAlt / RAD, day = sDeg >= -2;
   const cx = w * 0.5, cy = h * 0.44, r = Math.min(w, h) * 0.24;
 
-  // Güneş / Ay doku + yumuşak hale
-  if (day) {
-    const sg = ctx.createRadialGradient(cx, cy, r * 0.35, cx, cy, r * 2.25);
+  // Güneş ve Ay aynı anda ufuktaysa ikisini de çiz (biri yoksa diğeri ortalanır)
+  const showSun = sDeg > -5;
+  const showMoon = (moonAlt / RAD) > -5 || !showSun;
+  const both = showSun && showMoon;
+  const sx = both ? w * 0.34 : cx;
+  const mx = both ? w * 0.66 : cx;
+
+  if (showMoon) {
+    const mr = both ? r * 0.85 : r;
+    const mg = ctx.createRadialGradient(mx, cy, mr * 0.4, mx, cy, mr * 2.1);
+    mg.addColorStop(0, 'rgba(205,224,255,0.48)');
+    mg.addColorStop(1, 'rgba(110,130,230,0)');
+    ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(mx, cy, mr * 2.1, 0, 6.283); ctx.fill();
+    if (moonImg.complete && moonImg.naturalWidth) {
+      ctx.save(); ctx.beginPath(); ctx.arc(mx, cy, mr, 0, 6.283); ctx.clip();
+      ctx.drawImage(moonImg, mx - mr, cy - mr, mr * 2, mr * 2);
+      ctx.fillStyle = 'rgba(7,11,26,' + ((1 - frac) * 0.78).toFixed(2) + ')';
+      ctx.beginPath(); ctx.arc(mx + mr * frac * 0.9, cy, mr * 1.05, 0, 6.283); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  if (showSun) {
+    const sr = both ? r * 0.85 : r;
+    const sg = ctx.createRadialGradient(sx, cy, sr * 0.35, sx, cy, sr * 2.25);
     sg.addColorStop(0, 'rgba(255,248,214,0.92)');
     sg.addColorStop(0.28, 'rgba(255,204,96,0.52)');
     sg.addColorStop(1, 'rgba(255,150,40,0)');
-    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(cx, cy, r * 2.25, 0, 6.283); ctx.fill();
+    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(sx, cy, sr * 2.25, 0, 6.283); ctx.fill();
     if (sunImg.complete && sunImg.naturalWidth) {
-      ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.283); ctx.clip();
-      ctx.drawImage(sunImg, cx - r * 1.46, cy - r * 1.46, r * 2.92, r * 2.92);
-      ctx.restore();
-    }
-  } else {
-    const mg = ctx.createRadialGradient(cx, cy, r * 0.4, cx, cy, r * 2.1);
-    mg.addColorStop(0, 'rgba(205,224,255,0.48)');
-    mg.addColorStop(1, 'rgba(110,130,230,0)');
-    ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(cx, cy, r * 2.1, 0, 6.283); ctx.fill();
-    if (moonImg.complete && moonImg.naturalWidth) {
-      ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.283); ctx.clip();
-      ctx.drawImage(moonImg, cx - r, cy - r, r * 2, r * 2);
-      ctx.fillStyle = 'rgba(7,11,26,' + ((1 - frac) * 0.78).toFixed(2) + ')';
-      ctx.beginPath(); ctx.arc(cx + r * frac * 0.9, cy, r * 1.05, 0, 6.283); ctx.fill();
+      ctx.save(); ctx.beginPath(); ctx.arc(sx, cy, sr, 0, 6.283); ctx.clip();
+      ctx.drawImage(sunImg, sx - sr * 1.46, cy - sr * 1.46, sr * 2.92, sr * 2.92);
       ctx.restore();
     }
   }
