@@ -108,15 +108,25 @@ static void OnEnvironment(HRESULT hr, ICoreWebView2Environment* env) {
   env3->Release();
   if (FAILED(hr)) Fail(L"CompositionController", hr);
 }
-
+// Masaüstü simgelerinin (SHELLDLL_DefView) arkasındaki WorkerW katmanını bulur
+static HWND FindDesktopWorkerW() {
+  HWND progman = FindWindowW(L"Progman", nullptr);
+  if (progman) {
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, &res);
+  }
+  HWND workerw = nullptr;
+  EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
+    HWND defView = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (defView) {
+      *reinterpret_cast<HWND*>(lParam) = FindWindowExW(nullptr, hwnd, L"WorkerW", nullptr);
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&workerw));
+  return workerw;
+}
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   switch (m) {
-    case WM_WINDOWPOSCHANGING: {  // hep diğer pencerelerin altında kal
-      WINDOWPOS* p = reinterpret_cast<WINDOWPOS*>(lp);
-      p->hwndInsertAfter = HWND_BOTTOM;
-      p->flags &= ~SWP_NOZORDER;
-      return 0;
-    }
     case WM_TRAY:
       if (LOWORD(lp) == WM_RBUTTONUP) {
         POINT pt;
@@ -174,6 +184,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
       nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return 1;
   SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
+  HWND workerW = FindDesktopWorkerW();
+  if (workerW) {
+    SetParent(g_hwnd, workerW);
+    SetWindowLongPtrW(g_hwnd, GWL_STYLE, (GetWindowLongPtrW(g_hwnd, GWL_STYLE) & ~WS_POPUP) | WS_CHILD);
+    SetWindowPos(g_hwnd, HWND_TOP, work.right - g_w - pad, work.top + pad, g_w, g_h, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+  }
 
   hr = DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&g_dcomp));
   if (SUCCEEDED(hr)) hr = g_dcomp->CreateTargetForHwnd(g_hwnd, TRUE, &g_target);
