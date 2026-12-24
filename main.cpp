@@ -1,5 +1,5 @@
 // main.cpp — Windows: şeffaf, tıklama geçirgen masaüstü gökyüzü widget'ı
-// (WebView2 + DirectComposition). Kapatma: saatin yanındaki simge → sağ tık → Çıkış
+// (WebView2 + DirectComposition). Sağ alt tepsi simgesi → Şehir Ayarla / Çıkış
 #ifndef UNICODE
 #define UNICODE
 #define _UNICODE
@@ -12,6 +12,7 @@
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -19,8 +20,8 @@
 #endif
 
 static const UINT WM_TRAY = WM_APP + 1;
-static HWND g_hwnd;
-static int g_w, g_h;
+static HWND g_hwnd = nullptr;
+static int g_w = 0, g_h = 0;
 static std::wstring g_dir;
 static NOTIFYICONDATAW g_nid = {};
 static IDCompositionDevice* g_dcomp = nullptr;
@@ -28,6 +29,10 @@ static IDCompositionTarget* g_target = nullptr;
 static IDCompositionVisual* g_visual = nullptr;
 static ICoreWebView2CompositionController* g_comp = nullptr;
 static ICoreWebView2Controller* g_ctrl = nullptr;
+
+static HWND g_dlg = nullptr;
+static HWND g_edit = nullptr;
+static HFONT g_font = nullptr;
 
 // WebView2 "işlem bitti" bildirimleri için küçük COM sınıfı
 template <class I, class T>
@@ -108,6 +113,7 @@ static void OnEnvironment(HRESULT hr, ICoreWebView2Environment* env) {
   env3->Release();
   if (FAILED(hr)) Fail(L"CompositionController", hr);
 }
+
 // Masaüstü simgelerinin (SHELLDLL_DefView) arkasındaki WorkerW katmanını bulur
 static HWND FindDesktopWorkerW() {
   HWND progman = FindWindowW(L"Progman", nullptr);
@@ -125,22 +131,154 @@ static HWND FindDesktopWorkerW() {
   }, reinterpret_cast<LPARAM>(&workerw));
   return workerw;
 }
+
+static void SendCityToWeb(const wchar_t* city) {
+  if (!g_ctrl || !city || !*city) return;
+  ICoreWebView2* web = nullptr;
+  if (SUCCEEDED(g_ctrl->get_CoreWebView2(&web)) && web) {
+    web->PostWebMessageAsString(city);
+    web->Release();
+  }
+}
+
+static LRESULT CALLBACK CityDlgProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+  switch (m) {
+    case DM_GETDEFID:
+      return MAKELONG(IDOK, DC_HASDEFID);
+    case WM_COMMAND:
+      if (LOWORD(wp) == IDOK) {
+        wchar_t buf[128] = {};
+        GetWindowTextW(g_edit, buf, 128);
+        if (buf[0]) SendCityToWeb(buf);
+        DestroyWindow(h);
+        return 0;
+      }
+      if (LOWORD(wp) == IDCANCEL) {
+        DestroyWindow(h);
+        return 0;
+      }
+      break;
+    case WM_CLOSE:
+      DestroyWindow(h);
+      return 0;
+    case WM_DESTROY:
+      g_dlg = nullptr;
+      g_edit = nullptr;
+      return 0;
+  }
+  return DefWindowProcW(h, m, wp, lp);
+}
+
+static void ShowCityDialog() {
+  if (g_dlg) {
+    SetForegroundWindow(g_dlg);
+    SetFocus(g_edit);
+    return;
+  }
+  HINSTANCE inst = GetModuleHandleW(nullptr);
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = CityDlgProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"ShareSkyCityDlg";
+    RegisterClassW(&wc);
+    reg = true;
+  }
+
+  int dpi = (int)GetDpiForSystem();
+  auto S = [dpi](int v) { return MulDiv(v, dpi, 96); };
+  if (!g_font) {
+    g_font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+  }
+
+  DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+  DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+  RECT wr = {0, 0, S(310), S(114)};
+  AdjustWindowRectExForDpi(&wr, style, FALSE, exStyle, dpi);
+  int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+
+  RECT work;
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  int wx = work.left + (work.right - work.left - ww) / 2;
+  int wy = work.top + (work.bottom - work.top - wh) / 2;
+
+  g_dlg = CreateWindowExW(exStyle, L"ShareSkyCityDlg", L"\u015Eehir Ayarla", style,
+      wx, wy, ww, wh, nullptr, nullptr, inst, nullptr);
+  if (!g_dlg) return;
+
+  RECT rc;
+  GetClientRect(g_dlg, &rc);
+  int cw = rc.right, pad = S(14);
+
+  HWND lbl = CreateWindowExW(0, L"STATIC",
+      L"\u015Eehir ad\u0131 veya enlem, boylam (\u00F6rn: \u0130stanbul):",
+      WS_CHILD | WS_VISIBLE, pad, S(12), cw - pad * 2, S(20), g_dlg, nullptr, inst, nullptr);
+  g_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+      pad, S(36), cw - pad * 2, S(26), g_dlg, (HMENU)100, inst, nullptr);
+  HWND ok = CreateWindowExW(0, L"BUTTON", L"Tamam",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+      cw - pad - S(168), S(74), S(80), S(28), g_dlg, (HMENU)IDOK, inst, nullptr);
+  HWND cancel = CreateWindowExW(0, L"BUTTON", L"\u0130ptal",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+      cw - pad - S(80), S(74), S(80), S(28), g_dlg, (HMENU)IDCANCEL, inst, nullptr);
+
+  HWND ctrls[] = {lbl, g_edit, ok, cancel};
+  for (HWND c : ctrls) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+
+  ShowWindow(g_dlg, SW_SHOW);
+  SetForegroundWindow(g_dlg);
+  SetFocus(g_edit);
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   switch (m) {
     case WM_TRAY:
-      if (LOWORD(lp) == WM_RBUTTONUP) {
+      if (LOWORD(lp) == WM_LBUTTONDBLCLK) {
+        ShowCityDialog();
+      } else if (LOWORD(lp) == WM_RBUTTONUP) {
         POINT pt;
         GetCursorPos(&pt);
+        HMENU cities = CreatePopupMenu();
+        AppendMenuW(cities, MF_STRING, 10, L"\u0130stanbul");
+        AppendMenuW(cities, MF_STRING, 11, L"Ankara");
+        AppendMenuW(cities, MF_STRING, 12, L"\u0130zmir");
+        AppendMenuW(cities, MF_STRING, 13, L"Bursa");
+        AppendMenuW(cities, MF_STRING, 14, L"Antalya");
+        AppendMenuW(cities, MF_STRING, 15, L"Viyana");
+
         HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, 2, L"\u015Eehir Ara / Ayarla...");
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)cities, L"H\u0131zl\u0131 \u015Eehir");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, 1, L"\u00C7\u0131k\u0131\u015F");
         SetForegroundWindow(h);
         int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, nullptr);
         DestroyMenu(menu);
-        if (cmd == 1) DestroyWindow(h);
+        if (cmd == 1) {
+          DestroyWindow(h);
+        } else if (cmd == 2) {
+          ShowCityDialog();
+        } else if (cmd >= 10 && cmd <= 15) {
+          const wchar_t* presets[] = {
+            L"\u0130stanbul", L"Ankara", L"\u0130zmir", L"Bursa", L"Antalya", L"Viyana"
+          };
+          SendCityToWeb(presets[cmd - 10]);
+        }
       }
       return 0;
     case WM_DESTROY:
       Shell_NotifyIconW(NIM_DELETE, &g_nid);
+      if (g_dlg) DestroyWindow(g_dlg);
+      if (g_font) {
+        DeleteObject(g_font);
+        g_font = nullptr;
+      }
       if (g_ctrl) g_ctrl->Close();
       PostQuitMessage(0);
       return 0;
@@ -184,6 +322,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
       nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return 1;
   SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
+
   HWND workerW = FindDesktopWorkerW();
   if (workerW) {
     SetParent(g_hwnd, workerW);
@@ -222,6 +361,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (g_dlg && IsDialogMessageW(g_dlg, &msg)) continue;
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
