@@ -49,26 +49,36 @@ jobs:
         run: |
           cl /EHsc /O2 /MT /utf-8 /I"webview2\build\native\include" main.cpp /Fe:sky-widget.exe /link /SUBSYSTEM:WINDOWS user32.lib ole32.lib advapi32.lib shell32.lib dcomp.lib "webview2\build\native\x64\WebView2LoaderStatic.lib"
 
+      - name: Create dist zip
+        shell: pwsh
+        run: |
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path "sky-widget.exe","sky.html","sun-256.webp","moon-256.webp" -DestinationPath "dist\sky-widget-windows.zip" -Force
+          Get-ChildItem dist
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: sky-widget-windows
-          path: |
-            sky-widget.exe
-            sky.html
-            sun-256.webp
-            moon-256.webp
+          path: dist/sky-widget-windows.zip
 
-      - name: Commit exe to repo root
+      - name: Commit dist zip to repo
         shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sky-widget.exe
+
+          if (Test-Path "sky-widget.exe") {
+            git rm -f --ignore-unmatch sky-widget.exe
+          }
+
+          git add -f dist
+
           git diff --cached --quiet
           if ($LASTEXITCODE -ne 0) {
-            git commit -m "Update sky-widget.exe [skip ci]"
+            git commit -m "Update dist/sky-widget-windows.zip [skip ci]"
             git push
           } else {
-            Write-Host "sky-widget.exe değişmedi, commit atlandı."
+            Write-Host "Zip değişmedi, commit atlandı."
           }
