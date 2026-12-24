@@ -1,4 +1,4 @@
-// main.cpp — Windows: şeffaf, tıklama geçirgen masaüstü gökyüzü widget'ı
+// main.cpp — Windows: masaüstü simgelerinin arkasında çalışan şeffaf gökyüzü widget'ı
 // (WebView2 + DirectComposition). Sağ alt tepsi simgesi → Şehir Ayarla / Çıkış
 #ifndef UNICODE
 #define UNICODE
@@ -20,10 +20,16 @@
 #endif
 
 static const UINT WM_TRAY = WM_APP + 1;
-static HWND g_hwnd = nullptr;
-static int g_w = 0, g_h = 0;
+static UINT g_msgTaskbarCreated = 0;
+
+static HWND g_hwnd = nullptr;          // Görsel widget penceresi (masaüstü simgelerinin arkasında)
+static HWND g_trayHwnd = nullptr;      // Tepsi simgesi ve zamanlayıcı için gizli yardımcı pencere
+static HWND g_desktopParent = nullptr; // Bağlanılan masaüstü katmanı (Progman veya WorkerW)
+
+static int g_w = 0, g_h = 0, g_screenX = 0, g_screenY = 0;
 static std::wstring g_dir;
 static NOTIFYICONDATAW g_nid = {};
+
 static IDCompositionDevice* g_dcomp = nullptr;
 static IDCompositionTarget* g_target = nullptr;
 static IDCompositionVisual* g_visual = nullptr;
@@ -71,6 +77,108 @@ static void Fail(const wchar_t* step, HRESULT hr) {
   PostQuitMessage(1);
 }
 
+static void CalcPlacement() {
+  int dpi = (int)GetDpiForSystem();
+  g_w = MulDiv(320, dpi, 96);
+  g_h = MulDiv(260, dpi, 96);
+  int pad = MulDiv(24, dpi, 96);
+  RECT work;
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  g_screenX = work.right - g_w - pad;
+  g_screenY = work.top + pad;
+}
+
+// Widget'ı hem Windows 11 24H2+ hem Windows 10/11 (23H2-) üzerinde masaüstü dosyalarının arkasına bağlar
+static bool AttachToDesktop() {
+  if (!g_hwnd) return false;
+  HWND progman = FindWindowW(L"Progman", nullptr);
+  if (!progman) return false;
+
+  DWORD_PTR res = 0;
+  SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &res);
+  SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, &res);
+
+  HWND parent = nullptr;
+  HWND insertAfter = HWND_TOP;
+  HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+  HWND childWorker = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+
+  if (defView && childWorker) {
+    // Windows 11 24H2+: Progman içinde SHELLDLL_DefView'in (dosyaların) hemen arkasına,
+    // duvar kağıdını çizen alt WorkerW'nin ise önüne yerleştir.
+    parent = progman;
+    insertAfter = defView;
+  } else {
+    // Windows 10 / Windows 11 (23H2 ve öncesi): SHELLDLL_DefView taşıyan pencerenin
+    // arkasındaki üst seviye WorkerW katmanını bul.
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+      if (FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        *reinterpret_cast<HWND*>(lp) = FindWindowExW(nullptr, hwnd, L"WorkerW", nullptr);
+        return FALSE;
+      }
+      return TRUE;
+    }, reinterpret_cast<LPARAM>(&parent));
+    insertAfter = HWND_TOP;
+  }
+
+  if (!parent) return false;
+
+  // WS_CHILD dönüşümünün manifest gerektirmeden çalışması için WS_EX_LAYERED kaldırılır
+  LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+  SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE,
+      (ex & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT)) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+
+  LONG_PTR st = GetWindowLongPtrW(g_hwnd, GWL_STYLE);
+  SetWindowLongPtrW(g_hwnd, GWL_STYLE,
+      (st & ~WS_POPUP) | WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS);
+
+  SetParent(g_hwnd, parent);
+
+  POINT pt = {g_screenX, g_screenY};
+  ScreenToClient(parent, &pt);
+  SetWindowPos(g_hwnd, insertAfter, pt.x, pt.y, g_w, g_h,
+               SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+  g_desktopParent = parent;
+  return true;
+}
+
+// Duvar kağıdı değişimi veya Explorer yenilenmesinde simgelerin arkasındaki sırayı korur
+static void EnsureDesktopOrder() {
+  if (!g_hwnd) return;
+  if (!g_desktopParent || !IsWindow(g_desktopParent) || GetParent(g_hwnd) != g_desktopParent) {
+    AttachToDesktop();
+    return;
+  }
+  HWND progman = FindWindowW(L"Progman", nullptr);
+  if (g_desktopParent == progman) {
+    HWND dv = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (dv && GetWindow(dv, GW_HWNDNEXT) != g_hwnd) {
+      SetWindowPos(g_hwnd, dv, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+  }
+}
+
+static void RepositionWidget() {
+  CalcPlacement();
+  if (!g_hwnd) return;
+  if (g_desktopParent && IsWindow(g_desktopParent) && GetParent(g_hwnd) == g_desktopParent) {
+    POINT pt = {g_screenX, g_screenY};
+    ScreenToClient(g_desktopParent, &pt);
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    HWND after = (g_desktopParent == progman)
+        ? FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)
+        : HWND_TOP;
+    SetWindowPos(g_hwnd, after ? after : HWND_TOP, pt.x, pt.y, g_w, g_h, SWP_NOACTIVATE);
+  } else {
+    SetWindowPos(g_hwnd, HWND_BOTTOM, g_screenX, g_screenY, g_w, g_h, SWP_NOACTIVATE);
+  }
+  if (g_ctrl) {
+    RECT rc = {0, 0, g_w, g_h};
+    g_ctrl->put_Bounds(rc);
+  }
+}
+
 static void OnController(HRESULT hr, ICoreWebView2CompositionController* comp) {
   if (FAILED(hr) || !comp) return Fail(L"WebView2 controller", hr);
   g_comp = comp;
@@ -88,6 +196,19 @@ static void OnController(HRESULT hr, ICoreWebView2CompositionController* comp) {
   g_ctrl->put_Bounds(rc);
   g_comp->put_RootVisualTarget(g_visual);
   g_dcomp->Commit();
+
+  if (!AttachToDesktop()) {
+    // Yedek: masaüstü katmanı bulunamazsa tıklama geçirgen olarak en alta koy
+    LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
+    SetWindowPos(g_hwnd, HWND_BOTTOM, g_screenX, g_screenY, g_w, g_h,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
+
+  g_ctrl->put_IsVisible(TRUE);
+  g_ctrl->NotifyParentWindowPositionChanged();
+  SetTimer(g_trayHwnd, 1, 2500, nullptr);
 
   ICoreWebView2* web = nullptr;
   ICoreWebView2_3* web3 = nullptr;
@@ -112,24 +233,6 @@ static void OnEnvironment(HRESULT hr, ICoreWebView2Environment* env) {
   h->Release();
   env3->Release();
   if (FAILED(hr)) Fail(L"CompositionController", hr);
-}
-
-// Masaüstü simgelerinin (SHELLDLL_DefView) arkasındaki WorkerW katmanını bulur
-static HWND FindDesktopWorkerW() {
-  HWND progman = FindWindowW(L"Progman", nullptr);
-  if (progman) {
-    DWORD_PTR res = 0;
-    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, &res);
-  }
-  HWND workerw = nullptr;
-  EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
-    HWND defView = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
-    if (defView) {
-      *reinterpret_cast<HWND*>(lParam) = FindWindowExW(nullptr, hwnd, L"WorkerW", nullptr);
-    }
-    return TRUE;
-  }, reinterpret_cast<LPARAM>(&workerw));
-  return workerw;
 }
 
 static void SendCityToWeb(const wchar_t* city) {
@@ -236,8 +339,35 @@ static void ShowCityDialog() {
   SetFocus(g_edit);
 }
 
-static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+static LRESULT CALLBACK SkyWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   switch (m) {
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATEANDEAT;
+    case WM_ERASEBKGND:
+      return 1;
+  }
+  return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK TrayWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+  if (g_msgTaskbarCreated && m == g_msgTaskbarCreated) {
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    g_desktopParent = nullptr;
+    AttachToDesktop();
+    return 0;
+  }
+  switch (m) {
+    case WM_TIMER:
+      if (wp == 1) EnsureDesktopOrder();
+      return 0;
+    case WM_DISPLAYCHANGE:
+      RepositionWidget();
+      return 0;
+    case WM_SETTINGCHANGE:
+      if (wp == SPI_SETWORKAREA) RepositionWidget();
+      return 0;
     case WM_TRAY:
       if (LOWORD(lp) == WM_LBUTTONDBLCLK) {
         ShowCityDialog();
@@ -257,6 +387,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)cities, L"H\u0131zl\u0131 \u015Eehir");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, 1, L"\u00C7\u0131k\u0131\u015F");
+
+        // g_hwnd yerine gizli g_trayHwnd öne alınır; masaüstü Z-sırası bozulmaz
         SetForegroundWindow(h);
         int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, nullptr);
         DestroyMenu(menu);
@@ -273,13 +405,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
       }
       return 0;
     case WM_DESTROY:
+      KillTimer(h, 1);
       Shell_NotifyIconW(NIM_DELETE, &g_nid);
       if (g_dlg) DestroyWindow(g_dlg);
+      if (g_ctrl) g_ctrl->Close();
+      if (g_hwnd) DestroyWindow(g_hwnd);
       if (g_font) {
         DeleteObject(g_font);
         g_font = nullptr;
       }
-      if (g_ctrl) g_ctrl->Close();
       PostQuitMessage(0);
       return 0;
   }
@@ -291,7 +425,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (FAILED(hr)) return 1;
 
-  // exe'nin bulunduğu klasör
   wchar_t path[MAX_PATH];
   GetModuleFileNameW(nullptr, path, MAX_PATH);
   g_dir = path;
@@ -301,34 +434,33 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     return 1;
   }
 
-  WNDCLASSW wc = {};
-  wc.lpfnWndProc = WndProc;
-  wc.hInstance = inst;
-  wc.lpszClassName = L"ShareSky";
-  RegisterClassW(&wc);
+  g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-  // Sağ üst köşe (ekran ölçeğine göre)
-  int dpi = (int)GetDpiForSystem();
-  g_w = MulDiv(320, dpi, 96);
-  g_h = MulDiv(260, dpi, 96);
-  int pad = MulDiv(24, dpi, 96);
-  RECT work;
-  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  WNDCLASSW wcSky = {};
+  wcSky.lpfnWndProc = SkyWndProc;
+  wcSky.hInstance = inst;
+  wcSky.lpszClassName = L"ShareSkySurface";
+  RegisterClassW(&wcSky);
+
+  WNDCLASSW wcTray = {};
+  wcTray.lpfnWndProc = TrayWndProc;
+  wcTray.hInstance = inst;
+  wcTray.lpszClassName = L"ShareSkyTray";
+  RegisterClassW(&wcTray);
+
+  g_trayHwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      wcTray.lpszClassName, L"Share Sky Tray", WS_POPUP,
+      0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+  if (!g_trayHwnd) return 1;
+
+  CalcPlacement();
 
   g_hwnd = CreateWindowExW(
-      WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-      wc.lpszClassName, L"Share Sky", WS_POPUP,
-      work.right - g_w - pad, work.top + pad, g_w, g_h,
+      WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      wcSky.lpszClassName, L"Share Sky", WS_POPUP,
+      g_screenX, g_screenY, g_w, g_h,
       nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return 1;
-  SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
-
-  HWND workerW = FindDesktopWorkerW();
-  if (workerW) {
-    SetParent(g_hwnd, workerW);
-    SetWindowLongPtrW(g_hwnd, GWL_STYLE, (GetWindowLongPtrW(g_hwnd, GWL_STYLE) & ~WS_POPUP) | WS_CHILD);
-    SetWindowPos(g_hwnd, HWND_TOP, work.right - g_w - pad, work.top + pad, g_w, g_h, SWP_FRAMECHANGED | SWP_NOACTIVATE);
-  }
 
   hr = DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&g_dcomp));
   if (SUCCEEDED(hr)) hr = g_dcomp->CreateTargetForHwnd(g_hwnd, TRUE, &g_target);
@@ -338,10 +470,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     Fail(L"DirectComposition", hr);
     return 1;
   }
-  ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
 
   g_nid.cbSize = sizeof(g_nid);
-  g_nid.hWnd = g_hwnd;
+  g_nid.hWnd = g_trayHwnd;
   g_nid.uID = 1;
   g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
   g_nid.uCallbackMessage = WM_TRAY;
