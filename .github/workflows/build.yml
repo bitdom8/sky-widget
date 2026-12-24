@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -55,3 +58,17 @@ jobs:
             sky.html
             sun-256.webp
             moon-256.webp
+
+      - name: Commit exe to repo root
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sky-widget.exe
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Update sky-widget.exe [skip ci]"
+            git push
+          } else {
+            Write-Host "sky-widget.exe değişmedi, commit atlandı."
+          }
